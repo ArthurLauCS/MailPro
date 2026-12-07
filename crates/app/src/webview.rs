@@ -153,8 +153,8 @@ unsafe fn setup(env: &ICoreWebView2Environment, c: &ICoreWebView2Controller, msg
         let env = env.clone();
         let blocked = tx.clone();
         // 正文没声明字体的地方用 PROSE：邮件自己的字体写在 body 或元素上，盖过这一条。内核看不到程序加载的字体，
-        // 文件由本地地址应答，第一次用到时才读
-        let style = format!(r#"<style>@font-face{{font-family:"{0}";src:url({BASE}font/prose)}}html{{font-family:"{0}","Microsoft YaHei UI",sans-serif}}</style>"#, theme::PROSE);
+        // 文件由本地地址应答，第一次用到时才读。页边距和阅读区头部的左边对齐，邮件自己写了 body 边距的照用
+        let style = format!(r#"<style>@font-face{{font-family:"{0}";src:url({BASE}font/prose)}}html{{font-family:"{0}","Microsoft YaHei UI",sans-serif}}body{{margin:16px 24px}}</style>"#, theme::PROSE);
         let font = OnceCell::new();
         wv.cast::<ICoreWebView2_22>()?.AddWebResourceRequestedFilterWithRequestSourceKinds(
             w!("*"),

@@ -116,6 +116,7 @@ async fn run(path: String, mut cmds: UnboundedReceiver<Cmd>, again: UnboundedSen
         Ok(db) => Rc::new(db),
         Err(e) => return drop(tx.unbounded_send(Event::Error { account: 0, msg: e.to_string() })),
     };
+    let _ = db.fill_snippets();
     let mut running = HashMap::new();
     // 正在进行的 Outlook 浏览器登录；同时只有一个添加 / 设置对话框，新的顶掉旧的
     let mut login: Option<JoinHandle<()>> = None;

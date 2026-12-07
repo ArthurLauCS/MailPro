@@ -1,4 +1,5 @@
-//! 设计令牌：StyleKit 的 Linear 风格。冷调中性色，近黑 / 冷白，1px 细线，不用阴影分层；强调色取应用图标的粉色。
+//! 设计令牌：StyleKit 的 Linear 风格。冷调中性色，近黑 / 白，1px 细线，不用阴影分层；强调色取应用图标的粉色，
+//! 主界面上语义红（`danger`）只标待看新信，账号断线、授权失效用橙色（`warning`）。
 //! 颜色写进组件库的主题，各处照旧用 `cx.theme()` 取。字号：正文和列表行 [`BODY`]，附注 text_xs（12），
 //! 栏标题 text_sm（14），分区标题 text_base（16），邮件主题 text_xl（20）；字重只用常规和 SEMIBOLD。
 
@@ -63,7 +64,7 @@ impl Palette {
 
     fn light() -> Palette {
         Palette {
-            bg: h(0xfbfbfb),
+            bg: h(0xffffff),
             panel: h(0xf4f4f5),
             raised: h(0xeaeaec),
             border: h(0xdfdfe2),
