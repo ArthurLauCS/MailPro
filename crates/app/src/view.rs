@@ -1,11 +1,13 @@
 //! 主窗口：顶栏（写邮件、刷新、搜索、待看新信、深浅色、浏览器、语言）和新信横幅，下面是账号轨道 / 文件夹栏 / 邮件列表 / 阅读区，
 //! 列表和阅读区的栏宽可拖。同步在后台引擎（[`engine`]）里跑，这里读数据库、发命令、按引擎的事件刷新。
 
+mod cards;
 mod compose;
 
 use crate::i18n::{EN, Lang, ROLES, T, ZH, t};
 use crate::theme::{self, BODY, DISPLAY, MONO, R_LG, R_MD};
 use crate::{browser, tray, webview};
+use cards::{Card, Cards, Op};
 use compose::{Compose, Respond};
 use chrono::{DateTime, Datelike, Local};
 use futures::StreamExt;
@@ -13,7 +15,7 @@ use futures::channel::mpsc::UnboundedSender;
 use futures::channel::oneshot;
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, DismissEvent, Div, ElementId, Entity, FontWeight, Hsla, KeyBinding, Modifiers, MouseButton,
+    AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, DismissEvent, Div, DragMoveEvent, ElementId, Entity, FontWeight, Hsla, KeyBinding, Modifiers, MouseButton,
     PathPromptOptions, Pixels, ScrollStrategy, SharedString, Subscription, Task, UniformListScrollHandle, WeakEntity, Window, actions, canvas, div, hsla, px,
     relative, uniform_list, white,
 };
@@ -22,7 +24,6 @@ use gpui_component::dialog::Dialog;
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::menu::{ContextMenuExt, DropdownMenu, PopupMenuItem};
 use gpui_component::notification::Notification;
-use gpui_component::resizable::{h_resizable, resizable_panel};
 use gpui_component::scroll::ScrollableElement;
 use gpui_component::theme::Theme;
 use gpui_component::tooltip::Tooltip;
@@ -47,6 +48,9 @@ use windows::Win32::Foundation::{HWND, RECT};
 
 /// 邮件列表一行的高度；虚拟列表要求每行等高
 const ROW: f32 = 82.;
+/// 列表栏最窄（也是默认）、最宽的宽度；最窄时英文顶栏的筛选、五位数的封数和未读数、全部标已读按钮仍放得下
+const LIST_MIN: f32 = 440.;
+const LIST_MAX: f32 = 800.;
 
 // F5：刷新全部邮箱
 actions!(mailpro, [Refresh]);
@@ -77,6 +81,33 @@ enum View {
     Fresh,
     Starred,
     Folder(i64, i64),
+}
+
+/// 列表栏和阅读区之间的分隔条拖动中；不画东西跟着鼠标
+struct Splitter;
+
+impl Render for Splitter {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        gpui::Empty
+    }
+}
+
+/// 分隔条：中间一条细线，悬停时线上浮出一小段粗条
+fn splitter(theme: &Theme) -> impl IntoElement {
+    div()
+        .id("splitter")
+        .group("splitter")
+        .flex_none()
+        .w(px(5.))
+        .h_full()
+        .flex()
+        .justify_center()
+        .items_center()
+        .bg(theme.background)
+        .cursor_col_resize()
+        .child(div().w(px(1.)).h_full().bg(theme.border))
+        .child(div().absolute().w(px(3.)).h(px(32.)).rounded_full().group_hover("splitter", |d| d.bg(theme.muted_foreground)))
+        .on_drag(Splitter, |_, _, _, cx| cx.new(|_| Splitter))
 }
 
 /// 拖动中的账号，跟着鼠标画一个强调色的小条
@@ -234,16 +265,18 @@ pub struct MailPro {
     /// 在这个账号的单账号视图里点了横幅的“稍后”：那里的横幅收起，别的账号再来新信才又显示
     snoozed: Option<i64>,
     tray: tray::Tray,
-    /// 收件箱 id → 已经弹过通知的最大 uid，见 [`MailPro::notify_new`]
+    /// 右下角的新信卡片
+    cards: Entity<Cards>,
+    /// 收件箱 id → 已经弹过卡片的最大 uid，见 [`MailPro::notify_new`]
     notified: HashMap<i64, u32>,
-    /// 最近一条通知点开后去哪：（账号，收件箱，只有一封时它的 uid）
-    notice: Option<(i64, i64, Option<u32>)>,
     /// 读好列表后要打开的那封（文件夹 id，uid）
     goto: Option<(i64, u32)>,
     /// 手动刷新还没同步完的账号 id；非空时刷新按钮转圈
     refreshing: HashSet<i64>,
     /// 鼠标下的列表行，它右上角浮出快捷操作
     hovered: Option<usize>,
+    /// 列表栏宽度，拖分隔条改
+    list_w: Pixels,
 }
 
 impl MailPro {
@@ -273,7 +306,9 @@ impl MailPro {
         })
         .detach();
         let (tx, mut rx) = futures::channel::mpsc::unbounded();
-        let tray = tray::Tray::new(&path, hwnd(window), t(cx), tx);
+        // 关窗口时藏到托盘存在设置 `tray` 里（1），默认缩到任务栏
+        let to_tray = db.setting("tray").ok().flatten().as_deref() == Some("1");
+        let tray = tray::Tray::new(&path, hwnd(window), t(cx), to_tray, tx);
         cx.spawn_in(window, async move |this, cx| {
             while let Some(e) = rx.next().await {
                 if this.update_in(cx, |v, window, cx| v.on_tray(e, window, cx)).is_err() {
@@ -282,13 +317,30 @@ impl MailPro {
             }
         })
         .detach();
+        let (tx, mut rx) = futures::channel::mpsc::unbounded();
+        let cards = cx.new(|_| Cards::new(tx));
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(op) = rx.next().await {
+                if this.update_in(cx, |v, window, cx| v.on_card(op, window, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        // 主窗口到了前台，卡片收起，由横幅接手
+        cx.observe_window_activation(window, |v, window, cx| {
+            if window.is_window_active() {
+                v.cards.update(cx, |c, cx| c.retain(|_| false, cx));
+            }
+        })
+        .detach();
         // 焦点在哪都算：没有元素处理的动作最后交给全局处理
         cx.bind_keys([KeyBinding::new("f5", Refresh, None)]);
         let view = cx.entity().downgrade();
         App::on_action(cx, move |_: &Refresh, cx| drop(view.update(cx, |v, cx| v.refresh(cx))));
-        // 关窗口只是藏起来，继续收信；从托盘菜单退出
+        // 关窗口只是缩到任务栏或藏到托盘，继续收信；从托盘菜单退出
         window.on_window_should_close(cx, |window, _| {
-            tray::hide(hwnd(window));
+            tray::close(hwnd(window));
             false
         });
 
@@ -342,14 +394,15 @@ impl MailPro {
             mode,
             snoozed: None,
             tray,
+            cards,
             notified: HashMap::new(),
-            notice: None,
             goto: None,
             refreshing: HashSet::new(),
             hovered: None,
+            list_w: px(LIST_MIN),
         };
         v.viewer(window, cx);
-        v.reload_accounts();
+        v.reload_accounts(cx);
         v.load(false, cx);
         v
     }
@@ -392,7 +445,7 @@ impl MailPro {
         cx.notify();
     }
 
-    fn reload_accounts(&mut self) {
+    fn reload_accounts(&mut self, cx: &mut App) {
         let old = std::mem::take(&mut self.accounts);
         // 拖动排过的顺序存在设置 `order` 里（空格分隔的 id），没排过的按添加顺序接在后面
         let order: Vec<i64> = self.db.setting("order").ok().flatten().unwrap_or_default().split_whitespace().filter_map(|s| s.parse().ok()).collect();
@@ -402,12 +455,13 @@ impl MailPro {
             let (error, expired) = old.iter().find(|a| a.acc.id == acc.id).map_or((None, false), |a| (a.error.clone(), a.expired));
             let id = acc.id;
             self.accounts.push(Acct { acc, folders: Vec::new(), fresh: Vec::new(), error, expired });
-            self.reload_folders(id);
+            self.reload_folders(id, cx);
         }
     }
 
-    /// 重读账号的文件夹、未读数和待看新信；托盘的未读数和红点跟着改（窗口藏着时不画，只能在这里改）
-    fn reload_folders(&mut self, account: i64) {
+    /// 重读账号的文件夹、未读数和待看新信；托盘、任务栏和窗口标题跟着改（窗口藏着时不画，只能在这里改），
+    /// 不再是待看新信的卡片收起
+    fn reload_folders(&mut self, account: i64, cx: &mut App) {
         let db = &self.db;
         let Some(a) = self.accounts.iter_mut().find(|a| a.acc.id == account) else { return };
         a.folders = db.folders(account).unwrap_or_default().into_iter().map(|f| (db.stats(f.id).map_or(0, |s| s.1), f)).map(|(n, f)| (f, n)).collect();
@@ -417,8 +471,9 @@ impl MailPro {
         if let Some(id) = inbox {
             self.notified.entry(id).or_insert_with(|| db.max_uid(id).unwrap_or(0));
         }
-        self.tray.unread(self.unread_total());
-        self.tray.alert(self.fresh_total() > 0);
+        let fresh: HashSet<u32> = a.fresh.iter().map(|h| h.uid).collect();
+        self.cards.update(cx, |c, cx| c.retain(|card| card.account != account || fresh.contains(&card.h.uid), cx));
+        self.tray.counts(self.fresh_total(), self.unread_total());
     }
 
     /// 全部账号的待看新信数
@@ -495,10 +550,10 @@ impl MailPro {
         self.load(false, cx);
     }
 
-    /// 全部已知晓：待看新信都去掉，邮件仍是未读
-    fn ack_all(&mut self, cx: &mut Context<Self>) {
-        let _ = self.db.clear_fresh();
-        self.reload_accounts();
+    /// 已知晓：`mail`（文件夹 id，uid）给定时只去掉这封的待看新信（卡片上的按钮），否则全部去掉；邮件仍是未读
+    fn ack(&mut self, mail: Option<(i64, u32)>, cx: &mut Context<Self>) {
+        let _ = self.db.clear_fresh(mail);
+        self.reload_accounts(cx);
         self.load(false, cx);
     }
 
@@ -638,7 +693,7 @@ impl MailPro {
         let trusted = self.db.images_allowed(&h.from_addr).unwrap_or(false);
         self.reading = Some(Reading::new(account, folder, uid, h.date, h.subject.clone(), from_text(h).to_string(), h.from_addr.clone(), trusted));
         let _ = self.cmd.unbounded_send(Cmd::Body { account, folder: f, uid });
-        self.mark((account, folder), store::SEEN, true, |h| h.uid == uid, cx);
+        self.mark((account, folder), store::SEEN, true, &[uid], cx);
         cx.notify();
     }
 
@@ -668,34 +723,42 @@ impl MailPro {
         cx.notify();
     }
 
-    /// 给文件夹里 `pick` 选出的邮件设上 / 去掉标记：先改本地，再让引擎写回服务器
-    fn mark(&mut self, (account, folder): (i64, i64), flag: u8, on: bool, pick: impl Fn(&Header) -> bool, cx: &mut Context<Self>) {
+    /// 给文件夹里的这些邮件设上 / 去掉标记：先改本地（已经是这个状态的跳过），再让引擎写回服务器。
+    /// 不在列表里的也改（新信卡片上的那封）
+    fn mark(&mut self, (account, folder): (i64, i64), flag: u8, on: bool, uids: &[u32], cx: &mut Context<Self>) {
         let Some(f) = self.folder(account, folder) else { return };
-        let hit = |h: &Header| h.folder == folder && (h.flags & flag != 0) != on && pick(h);
-        let uids: Vec<u32> = self.headers.iter().filter(|h| hit(h)).map(|h| h.uid).collect();
-        if uids.is_empty() || self.db.mark(folder, &uids, flag, on).is_err() {
-            return;
-        }
-        // 选出的这些标记位都和目标相反，翻过来即是；标成已读的和库里一样不再算待看新信
-        self.headers.iter_mut().filter(|h| hit(h)).for_each(|h| {
+        let changed: HashSet<u32> = match self.db.mark(folder, uids, flag, on) {
+            Ok(changed) if !changed.is_empty() => changed.into_iter().collect(),
+            _ => return,
+        };
+        // 列表里和目标相反的行翻过来；标成已读的和库里一样不再算待看新信
+        let mut n = 0;
+        for h in self.headers.iter_mut().filter(|h| h.folder == folder && changed.contains(&h.uid) && (h.flags & flag != 0) != on) {
             h.flags ^= flag;
             h.fresh &= h.flags & store::SEEN == 0;
-        });
+            n += 1;
+        }
         if flag == store::SEEN {
-            let n = uids.len() as u32;
             self.unread = if on { self.unread.saturating_sub(n) } else { self.unread + n };
         }
         let _ = self.cmd.unbounded_send(Cmd::Flush { account, folder: f });
-        self.reload_folders(account);
+        self.reload_folders(account, cx);
+        // 改了的信有的不在列表行里（卡片上的那封、过期的行）：列表的未读数重读
+        if n < changed.len() as u32 && self.sources(cx).0.contains(&folder) {
+            self.load(true, cx);
+        }
         cx.notify();
     }
 
     /// 列表里的未读全部标已读，按所在文件夹分别写回
     fn mark_all_read(&mut self, cx: &mut Context<Self>) {
-        let folders: HashSet<i64> = self.headers.iter().filter(|h| h.flags & store::SEEN == 0).map(|h| h.folder).collect();
-        for folder in folders {
+        let mut unread: HashMap<i64, Vec<u32>> = HashMap::new();
+        for h in self.headers.iter().filter(|h| h.flags & store::SEEN == 0) {
+            unread.entry(h.folder).or_default().push(h.uid);
+        }
+        for (folder, uids) in unread {
             if let Some(account) = self.locate(folder).map(|(a, _)| a.acc.id) {
-                self.mark((account, folder), store::SEEN, true, |_| true, cx);
+                self.mark((account, folder), store::SEEN, true, &uids, cx);
             }
         }
     }
@@ -761,8 +824,7 @@ impl MailPro {
             }
             Act::Seen(on) | Act::Star(on) => {
                 let flag = if matches!(act, Act::Seen(_)) { store::SEEN } else { store::FLAGGED };
-                let uids: HashSet<u32> = uids.into_iter().collect();
-                self.mark(place, flag, on, |h| uids.contains(&h.uid), cx);
+                self.mark(place, flag, on, &uids, cx);
             }
         }
     }
@@ -798,7 +860,7 @@ impl MailPro {
             self.anchor = self.anchor.filter(|u| !gone.contains(u));
         }
         let _ = self.cmd.unbounded_send(Cmd::Move { account, folder: f, uids, to });
-        self.reload_folders(account);
+        self.reload_folders(account, cx);
         cx.notify();
     }
 
@@ -809,15 +871,15 @@ impl MailPro {
                 if let Some(a) = self.accounts.iter_mut().find(|a| a.acc.id == account) {
                     (a.error, a.expired) = (None, false);
                 }
-                self.reload_folders(account);
+                self.reload_folders(account, cx);
                 // 新加的账号刚列出文件夹：单账号视图换到它的收件箱
                 if self.view == View::Folder(account, 0) {
                     self.select(self.inbox_view(account), cx);
                 }
             }
             Event::Changed { account, folder } => {
-                self.reload_folders(account);
-                self.notify_new(account, folder, window, t);
+                self.reload_folders(account, cx);
+                self.notify_new(account, folder, window, cx);
                 if self.sources(cx).0.contains(&folder) {
                     self.load(true, cx);
                 }
@@ -856,7 +918,7 @@ impl MailPro {
             }
             Event::Browse(url) => self.browse(url, cx),
             Event::Added(Ok(account)) => {
-                self.reload_accounts();
+                self.reload_accounts(cx);
                 if self.form.take().is_some() && window.has_active_dialog(cx) {
                     window.close_dialog(cx);
                 }
@@ -875,9 +937,9 @@ impl MailPro {
         cx.notify();
     }
 
-    /// 收件箱新到了待看新信（uid 比弹过的大的）：别的账号来的让“稍后”收起的横幅再出现；窗口不在前台时弹通知。
-    /// 一封显示发件人、主题和正文开头（收信时已预取，太大的没有），点开即打开它；多封合成一条，每行一封的发件人和主题，点开打开收件箱
-    fn notify_new(&mut self, account: i64, folder: i64, window: &Window, t: &T) {
+    /// 收件箱新到了待看新信（uid 比弹过的大的）：别的账号来的让“稍后”收起的横幅再出现；窗口不在前台时闪任务栏按钮，
+    /// 系统不在全屏、演示或勿扰时每封弹一张卡片
+    fn notify_new(&mut self, account: i64, folder: i64, window: &Window, cx: &mut App) {
         let Some(a) = self.accounts.iter().find(|a| a.acc.id == account) else { return };
         if a.inbox().is_none_or(|f| f.0.id != folder) {
             return;
@@ -892,33 +954,52 @@ impl MailPro {
         if window.is_window_active() {
             return;
         }
-        match &new[..] {
-            [h] => self.tray.notify(from_text(h), format!("{}\n{}", subject_text(t, h), h.snippet).trim_end()),
-            _ => {
-                let lines: Vec<String> = new.iter().map(|h| format!("{}{}{}", from_text(h), t.colon, subject_text(t, h))).collect();
-                self.tray.notify(&t.new_mail.replace("{n}", &new.len().to_string()), &lines.join("\n"));
-            }
+        self.tray.flash();
+        if cards::quiet() {
+            return;
         }
-        self.notice = Some((account, folder, (new.len() == 1).then_some(top)));
+        // 卡片按到达先后排：uid 小的先到
+        let mut new = new;
+        new.sort_by_key(|h| h.uid);
+        let new = new.into_iter().map(|h| Card::new(account, a.acc.email.clone(), h.clone())).collect();
+        Cards::push(&self.cards, new, cx);
     }
 
     fn on_tray(&mut self, e: tray::Event, window: &mut Window, cx: &mut Context<Self>) {
         match e {
-            tray::Event::Open => {}
-            tray::Event::Clicked => {
-                if let Some((account, folder, uid)) = self.notice {
-                    self.reveal(account, folder, uid, window, cx);
-                }
+            tray::Event::Open => self.bring_up(window),
+            tray::Event::ToTray(on) => {
+                let _ = self.db.set_setting("tray", if on { "1" } else { "0" });
             }
             tray::Event::Exit => {
                 self.tray.remove();
-                return cx.quit();
+                cx.quit();
             }
             tray::Event::Readd => {
                 self.tray.add();
-                return self.tray.badge();
+                self.tray.badge();
             }
         }
+    }
+
+    /// 卡片上的按钮：打开那封、标已读、已知晓，或打开待看新信视图
+    fn on_card(&mut self, op: Op, window: &mut Window, cx: &mut Context<Self>) {
+        match op {
+            Op::Open(account, folder, uid) => {
+                self.reveal(account, folder, Some(uid), window, cx);
+                self.bring_up(window);
+            }
+            Op::Read(account, folder, uid) => self.mark((account, folder), store::SEEN, true, &[uid], cx),
+            Op::Ack(folder, uid) => self.ack(Some((folder, uid)), cx),
+            Op::All => {
+                self.go(View::Fresh, window, cx);
+                self.bring_up(window);
+            }
+        }
+    }
+
+    /// 显示主窗口并带到前台：从托盘藏着、缩在任务栏都行
+    fn bring_up(&mut self, window: &mut Window) {
         tray::show(hwnd(window));
         self.tray.badge();
         window.activate_window();
@@ -1081,7 +1162,7 @@ impl MailPro {
             if !relogin {
                 let _ = self.db.add_account(&acc);
                 let _ = self.cmd.unbounded_send(Cmd::Restart(acc.id));
-                self.reload_accounts();
+                self.reload_accounts(cx);
                 self.form = None;
                 window.close_dialog(cx);
                 return;
@@ -1264,7 +1345,7 @@ impl MailPro {
                     return None;
                 }
                 let go = (self.view != View::Fresh).then(|| Button::new("only-fresh").link().xsmall().label(t.only_fresh).on_click(cx.listener(|v, _, window, cx| v.go(View::Fresh, window, cx))));
-                let ack = Button::new("ack-all").outline().xsmall().label(t.ack_all).on_click(cx.listener(|v, _, _, cx| v.ack_all(cx)));
+                let ack = Button::new("ack-all").outline().xsmall().label(t.ack_all).on_click(cx.listener(|v, _, _, cx| v.ack(None, cx)));
                 (t.arrived, t.fresh_in.replace("{list}", &counts.join(t.sep)), go, ack)
             }
         };
@@ -2029,11 +2110,21 @@ impl Render for MailPro {
         let folders = self.show_folders.then(|| self.folders(cx));
         v_flex().size_full().text_size(BODY).child(self.top_bar(cx)).children(self.banner(cx)).child(
             h_flex().flex_1().min_h_0().child(self.rail(cx)).children(folders).child(
-                div().flex_1().min_w_0().h_full().child(
-                    h_resizable("columns")
-                        .child(resizable_panel().size(px(400.)).size_range(px(300.)..px(800.)).child(self.list(cx)))
-                        .child(resizable_panel().child(self.reader(show, cx))),
-                ),
+                // 列表栏宽度固定（拖分隔条才改），文件夹栏开合、窗口变宽变窄时只改阅读区；窗口窄得放不下时列表栏才让出，最窄 LIST_MIN
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .on_drag_move(cx.listener(|v, e: &DragMoveEvent<Splitter>, _, cx| {
+                        let w = (e.event.position.x - e.bounds.left()).clamp(px(LIST_MIN), px(LIST_MAX));
+                        if w != v.list_w {
+                            v.list_w = w;
+                            cx.notify();
+                        }
+                    }))
+                    .child(div().w(self.list_w).min_w(px(LIST_MIN)).h_full().child(self.list(cx)))
+                    .child(splitter(cx.theme()))
+                    .child(div().flex_1().min_w_0().h_full().child(self.reader(show, cx))),
             ),
         )
     }
@@ -2145,12 +2236,12 @@ fn move_dialog(folders: &[Folder], place: (i64, i64), uids: &[u32], view: &WeakE
     dialog.title(title(t.move_to.trim_end_matches('…'))).w(px(360.)).child(v_flex().id("folders").max_h(px(420.)).overflow_y_scroll().children(rows))
 }
 
-/// 对话框标题：衬线粗体
 fn hwnd(window: &Window) -> HWND {
     let RawWindowHandle::Win32(h) = HasWindowHandle::window_handle(window).expect("window handle").as_raw() else { unreachable!() };
     HWND(h.hwnd.get() as _)
 }
 
+/// 对话框标题：衬线粗体
 fn title(s: &str) -> impl IntoElement {
     div().text_base().font_weight(FontWeight::SEMIBOLD).child(s.to_string())
 }

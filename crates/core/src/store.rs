@@ -40,6 +40,7 @@ pub struct Folder {
     pub role: Option<String>,
 }
 
+#[derive(Clone)]
 pub struct Header {
     /// 所在文件夹；[`Store::put_headers`] 不看它，按参数存
     pub folder: i64,
@@ -309,9 +310,10 @@ impl Store {
         Ok(())
     }
 
-    /// 全部已知晓：全部账号的待看新信都去掉，邮件仍是未读
-    pub fn clear_fresh(&self) -> Result<()> {
-        self.0.execute("UPDATE message SET fresh = 0 WHERE fresh = 1", [])?;
+    /// 已知晓：`mail`（文件夹 id，uid）给定时只去掉这封的待看新信，否则去掉全部账号的；邮件仍是未读
+    pub fn clear_fresh(&self, mail: Option<(i64, u32)>) -> Result<()> {
+        let (folder, uid) = mail.unzip();
+        self.0.execute("UPDATE message SET fresh = 0 WHERE fresh = 1 AND (?1 IS NULL OR folder = ?1 AND uid = ?2)", params![folder, uid])?;
         Ok(())
     }
 
@@ -357,22 +359,27 @@ impl Store {
         self.0.query_row(&format!("SELECT COUNT(*) FROM message WHERE {cond}"), rusqlite::params_from_iter(like), |r| r.get(0))
     }
 
-    /// 本地设上 / 去掉一个标记（[`SEEN`]、[`FLAGGED`]），同时记待写回，下次同步这个文件夹时写回服务器；标成已读的不再算待看新信
-    pub fn mark(&self, folder: i64, uids: &[u32], flag: u8, on: bool) -> Result<()> {
+    /// 本地设上 / 去掉一个标记（[`SEEN`]、[`FLAGGED`]），同时记待写回，下次同步这个文件夹时写回服务器；标成已读的不再算待看新信。
+    /// 已经是这个状态的跳过，返回真正改了的 uid
+    pub fn mark(&self, folder: i64, uids: &[u32], flag: u8, on: bool) -> Result<Vec<u32>> {
         let tx = self.0.unchecked_transaction()?;
         let bits = if on { flag } else { 0 };
+        let mut changed = Vec::new();
         {
-            let mut set = tx.prepare("UPDATE message SET flags = flags & ~?3 | ?4, fresh = fresh AND ?4 & 1 = 0 WHERE folder = ?1 AND uid = ?2")?;
+            let mut set = tx.prepare("UPDATE message SET flags = flags & ~?3 | ?4, fresh = fresh AND ?4 & 1 = 0 WHERE folder = ?1 AND uid = ?2 AND flags & ?3 <> ?4")?;
             let mut add = tx.prepare(
                 "INSERT INTO pending (folder, uid, bits, mask) VALUES (?1, ?2, ?4, ?3)
                  ON CONFLICT DO UPDATE SET bits = bits & ~?3 | ?4, mask = mask | ?3",
             )?;
-            for uid in uids {
-                set.execute(params![folder, uid, flag, bits])?;
-                add.execute(params![folder, uid, flag, bits])?;
+            for &uid in uids {
+                if set.execute(params![folder, uid, flag, bits])? > 0 {
+                    add.execute(params![folder, uid, flag, bits])?;
+                    changed.push(uid);
+                }
             }
         }
-        tx.commit()
+        tx.commit()?;
+        Ok(changed)
     }
 
     /// (uid, 改过的标记位, 它们的新值)
@@ -528,7 +535,10 @@ mod tests {
         assert_eq!(fresh(), [5]);
         assert_eq!(db.count(&[f], FRESH, &[]).unwrap(), 1);
         assert!(db.list(&[f], 0, &[]).unwrap()[0].fresh);
-        db.clear_fresh().unwrap();
+        // 已经是这个状态的不再记待写回，只返回真正改了的
+        assert_eq!(db.mark(f, &[2, 5], SEEN, false).unwrap(), Vec::<u32>::new());
+        assert_eq!(db.mark(f, &[2, 3], FLAGGED, true).unwrap(), [3]);
+        db.clear_fresh(None).unwrap();
         assert!(fresh().is_empty());
 
         // 存正文时记正文开头；早先存的正文没有，补上
@@ -538,6 +548,12 @@ mod tests {
         db.fill_snippets().unwrap();
         let snippets: Vec<String> = db.list(&[f], 0, &[]).unwrap().into_iter().take(2).map(|h| h.snippet).collect();
         assert_eq!(snippets, ["hello", "早先 存的"]);
+
+        // 一封的已知晓只去掉它
+        db.put_headers(f, &[header(6), header(7)]).unwrap();
+        db.set_fresh(f, 5).unwrap();
+        db.clear_fresh(Some((f, 6))).unwrap();
+        assert_eq!(fresh(), [7]);
     }
 
     #[test]
