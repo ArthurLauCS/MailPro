@@ -57,9 +57,9 @@ impl Compose {
 }
 
 impl MailPro {
-    /// 写新邮件：用正在看的那封所属的账号发，否则用选中文件夹的
+    /// 写新邮件：用正在看的那封所属的账号发，否则用单账号视图的账号，再否则第一个账号
     pub(super) fn compose(&mut self, mail: Mail, window: &mut Window, cx: &mut Context<Self>) {
-        let account = self.reading.as_ref().map(|r| r.account).filter(|&a| a != 0).or(self.sel.map(|s| s.0)).or(self.accounts.first().map(|a| a.acc.id));
+        let account = self.reading.as_ref().map(|r| r.account).filter(|&a| a != 0).or(self.view_account()).or(self.accounts.first().map(|a| a.acc.id));
         if let Some(account) = account {
             self.open_compose(account, t(cx).compose, mail, None, None, window, cx);
         }

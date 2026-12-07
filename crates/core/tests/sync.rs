@@ -9,7 +9,7 @@ use futures::future::{Either, select};
 use mailpro_core::imap::{self, Changes, Event, Session};
 use mailpro_core::message;
 use mailpro_core::smtp::{self, Mail};
-use mailpro_core::store::{Account, FLAGGED, SEEN, Store};
+use mailpro_core::store::{self, Account, FLAGGED, SEEN, Store};
 use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio::time::sleep;
@@ -53,7 +53,7 @@ fn syncs_against_server() {
         let names: Vec<_> = db.folders(acc.id).unwrap().into_iter().map(|f| imap::folder_name(&f.name)).collect();
         assert_eq!(names, ["INBOX", "已发送"]);
         let inbox = || db.folders(acc.id).unwrap().remove(0);
-        let list = db.list(inbox().id, 10).unwrap();
+        let list = db.list(&[inbox().id], 0, &[]).unwrap();
         assert_eq!(list.len(), 3);
         assert!(list.iter().all(|h| h.from_name == "测试" && h.subject.starts_with("测试 ") && h.flags == 0));
         assert_eq!(list.iter().filter(|h| h.attach).map(|h| h.uid).collect::<Vec<_>>(), [3]);
@@ -74,7 +74,9 @@ fn syncs_against_server() {
         let ch = imap::sync_folder(&mut me, &db, &inbox()).await.unwrap();
         assert_eq!(ch, Changes { new: 1, flags: 1, gone: 1 });
         assert_eq!(db.stats(inbox().id).unwrap(), (3, 1));
-        assert_eq!(db.list(inbox().id, 10).unwrap()[0].flags & SEEN, 0);
+        // 首次同步后新到的未读信是待看新信，首次拉下的不是
+        let fresh: Vec<u32> = db.list(&[inbox().id], store::FRESH, &[]).unwrap().iter().map(|h| h.uid).collect();
+        assert_eq!(fresh, [4]);
 
         // 正文：下载后进缓存，且不会顺带标已读
         let raw = imap::fetch_body(&mut me, &db, &inbox(), 4).await.unwrap().unwrap();
@@ -151,7 +153,7 @@ fn sends_and_saves_drafts() {
         let drafts = db.folders(acc.id).unwrap().into_iter().find(|f| f.name == "Drafts").unwrap();
         imap::append(&mut s, &drafts, &b.copy, "(\\Draft \\Seen)").await.unwrap();
         assert_eq!(imap::sync_folder(&mut s, &db, &drafts).await.unwrap(), Changes { new: 1, ..Default::default() });
-        let h = db.list(drafts.id, 1).unwrap().remove(0);
+        let h = db.list(&[drafts.id], 0, &[]).unwrap().remove(0);
         assert_eq!((h.subject.as_str(), h.flags & SEEN, h.attach), ("测试 发信", SEEN, true));
         let raw = imap::fetch_body(&mut s, &db, &drafts, h.uid).await.unwrap().unwrap();
         assert_eq!(message::original(&raw).unwrap().bcc.iter().map(|m| m.email.to_string()).collect::<Vec<_>>(), ["hidden@localhost"]);

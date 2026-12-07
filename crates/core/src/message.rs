@@ -13,6 +13,8 @@ static URL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"https?://(?:[^\s<>"
 pub struct Message {
     pub subject: String,
     pub from: String,
+    /// 收件人，`名字 <地址>` 用逗号分隔
+    pub to: String,
     /// 清洗后的正文；纯文本邮件由 mail-parser 转成 HTML、网址补成链接后同样清洗
     pub body: Clean,
     /// 按 `body.cids` 下标对应的内嵌资源：(Content-Type, 内容)
@@ -41,10 +43,12 @@ impl Attachment {
 
 pub fn parse(raw: &[u8]) -> Option<Message> {
     let msg = MessageParser::new().parse(raw)?;
-    let from = msg.from().and_then(|l| l.first()).map(|m| match (m.name(), m.address()) {
+    let show = |m: mail_parser::Mailbox| match (m.name(), m.address()) {
         (Some(n), Some(a)) => format!("{n} <{a}>"),
         (n, a) => n.or(a).unwrap_or_default().to_string(),
-    });
+    };
+    let from = msg.from().and_then(|l| l.first()).map(show);
+    let to: Vec<String> = msg.to().map(|l| l.mailboxes().map(show).collect()).unwrap_or_default();
     let mut html = msg.body_html(0).unwrap_or_default().into_owned();
     if msg.html_body().next().is_some_and(|p| matches!(p.kind(), PartKind::Text)) {
         html = linkify(&html);
@@ -74,6 +78,7 @@ pub fn parse(raw: &[u8]) -> Option<Message> {
     Some(Message {
         subject: msg.subject().unwrap_or_default().to_string(),
         from: from.unwrap_or_default(),
+        to: to.join(", "),
         body,
         inline,
         attachments,
@@ -88,6 +93,12 @@ fn content_type(p: &MessagePart) -> String {
         Some(cs) => format!("{ct}; charset={cs}"),
         None => ct,
     }
+}
+
+/// 列表里显示的正文开头：纯文本正文（只有 HTML 时转成文本）的前 100 个字（列表一行放得下），空白合成一个空格
+pub fn snippet(raw: &[u8]) -> String {
+    let text = MessageParser::new().parse(raw).and_then(|m| m.body_text(0).map(|t| t.into_owned())).unwrap_or_default();
+    text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(100).collect()
 }
 
 /// 换掉 Windows 文件名里不许有的字符，去掉首尾空白
@@ -202,6 +213,14 @@ mod tests {
         let m = super::parse(b"Subject: x\r\nContent-Type: text/plain\r\n\r\nSee https://a.example/t?code=1&b=2. Or <https://b.example/>\r\n").unwrap();
         assert_eq!(m.body.links, ["https://a.example/t?code=1&b=2", "https://b.example/"]);
         assert!(m.body.html.contains(r#"">https://b.example/</a>&gt;"#), "{}", m.body.html);
+    }
+
+    #[test]
+    fn snippet_and_recipients() {
+        let raw = b"From: a@x\r\nTo: Li <li@x>, w@x\r\nContent-Type: text/html\r\n\r\n<p>Hi&nbsp;all,</p>\r\n<p>  see   you</p>\r\n";
+        assert_eq!(super::snippet(raw), "Hi all, see you");
+        assert_eq!(super::parse(raw).unwrap().to, "Li <li@x>, w@x");
+        assert_eq!(super::snippet(format!("Subject: x\r\n\r\n{}", "字".repeat(300)).as_bytes()).chars().count(), 100);
     }
 
     #[test]

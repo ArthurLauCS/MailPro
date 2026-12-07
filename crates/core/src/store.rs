@@ -1,5 +1,6 @@
 //! 本地缓存：账号、文件夹、邮件头和标记、下载过的正文，以及还没写回服务器的已读改动。
 
+use crate::message;
 use rusqlite::{Connection, OptionalExtension, Result, params};
 use std::collections::HashSet;
 use std::time::Duration;
@@ -39,6 +40,7 @@ pub struct Folder {
     pub role: Option<String>,
 }
 
+#[derive(Clone)]
 pub struct Header {
     /// 所在文件夹；[`Store::put_headers`] 不看它，按参数存
     pub folder: i64,
@@ -51,7 +53,18 @@ pub struct Header {
     pub from_name: String,
     pub from_addr: String,
     pub subject: String,
+    /// 待看新信：首次同步完成后收件箱新到的未读信，变成已读、被移走或点了“已知晓”才去掉。
+    /// [`Store::put_headers`] 不看它，由 [`Store::set_fresh`] 记
+    pub fresh: bool,
+    /// 正文开头一行，正文缓存过的才有。[`Store::put_headers`] 不看它，由 [`Store::put_body`] 记
+    pub snippet: String,
 }
+
+/// [`Store::list`] 的筛选条件，可以叠加
+pub const UNREAD: u8 = 1;
+pub const STARRED: u8 = 2;
+pub const ATTACHED: u8 = 4;
+pub const FRESH: u8 = 8;
 
 const SCHEMA: &str = "
 PRAGMA foreign_keys = ON;
@@ -93,12 +106,16 @@ const MIGRATIONS: &[&str] = &[
      ALTER TABLE account ADD COLUMN smtp_host TEXT NOT NULL DEFAULT '';
      ALTER TABLE account ADD COLUMN smtp_port INTEGER NOT NULL DEFAULT 465;
      UPDATE account SET smtp_host = CASE WHEN host LIKE 'imap.%' THEN 'smtp.' || substr(host, 6) ELSE host END",
+    // snippet 为 NULL 且有正文缓存的，由 [`Store::fill_snippets`] 补上
+    "ALTER TABLE message ADD COLUMN fresh INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE message ADD COLUMN snippet TEXT;
+     CREATE INDEX message_fresh ON message (folder, date) WHERE fresh = 1",
 ];
 
 pub struct Store(Connection);
 
 /// 读 [`Header`] 的列，和 [`header`] 的下标对应
-const HEADER: &str = "folder, uid, flags, date, size, attach, from_name, from_addr, subject";
+const HEADER: &str = "folder, uid, flags, date, size, attach, from_name, from_addr, subject, fresh, COALESCE(snippet, '')";
 
 fn header(r: &rusqlite::Row) -> Result<Header> {
     Ok(Header {
@@ -111,6 +128,8 @@ fn header(r: &rusqlite::Row) -> Result<Header> {
         from_name: r.get(6)?,
         from_addr: r.get(7)?,
         subject: r.get(8)?,
+        fresh: r.get(9)?,
+        snippet: r.get(10)?,
     })
 }
 
@@ -266,18 +285,14 @@ impl Store {
         )
     }
 
-    /// 最新一封的收到时间（INTERNALDATE），空文件夹为 0
-    pub fn latest(&self, folder: i64) -> Result<i64> {
-        self.0.query_row("SELECT COALESCE(MAX(date), 0) FROM message WHERE folder = ?1", [folder], |r| r.get(0))
-    }
-
     /// 返回新增封数；已有的不覆盖，标记由 [`Store::set_flags`] 更新
     pub fn put_headers(&self, folder: i64, headers: &[Header]) -> Result<usize> {
         let tx = self.0.unchecked_transaction()?;
         let mut n = 0;
         {
             let mut st = tx.prepare(
-                "INSERT OR IGNORE INTO message VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                "INSERT OR IGNORE INTO message (folder, uid, flags, date, size, attach, from_name, from_addr, subject)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             )?;
             for h in headers {
                 n += st.execute(params![
@@ -289,13 +304,26 @@ impl Store {
         Ok(n)
     }
 
-    /// 用服务器的标记更新本地，有待写回改动的邮件以本地为准；返回实际变了的封数
+    /// uid 大于 `after` 的未读信记为待看新信（收件箱首次同步完成后新拉到的）
+    pub fn set_fresh(&self, folder: i64, after: u32) -> Result<()> {
+        self.0.execute("UPDATE message SET fresh = 1 WHERE folder = ?1 AND uid > ?2 AND flags & 1 = 0", params![folder, after])?;
+        Ok(())
+    }
+
+    /// 已知晓：`mail`（文件夹 id，uid）给定时只去掉这封的待看新信，否则去掉全部账号的；邮件仍是未读
+    pub fn clear_fresh(&self, mail: Option<(i64, u32)>) -> Result<()> {
+        let (folder, uid) = mail.unzip();
+        self.0.execute("UPDATE message SET fresh = 0 WHERE fresh = 1 AND (?1 IS NULL OR folder = ?1 AND uid = ?2)", params![folder, uid])?;
+        Ok(())
+    }
+
+    /// 用服务器的标记更新本地，有待写回改动的邮件以本地为准；变成已读的不再算待看新信。返回实际变了的封数
     pub fn set_flags(&self, folder: i64, flags: &[(u32, u8)]) -> Result<usize> {
         let tx = self.0.unchecked_transaction()?;
         let mut n = 0;
         {
             let mut st = tx.prepare(
-                "UPDATE message SET flags = ?3 WHERE folder = ?1 AND uid = ?2 AND flags <> ?3
+                "UPDATE message SET flags = ?3, fresh = fresh AND ?3 & 1 = 0 WHERE folder = ?1 AND uid = ?2 AND flags <> ?3
                  AND NOT EXISTS (SELECT 1 FROM pending WHERE folder = ?1 AND uid = ?2)",
             )?;
             for (uid, f) in flags {
@@ -317,45 +345,41 @@ impl Store {
         Ok(n)
     }
 
-    /// 最新的 `limit` 封
-    pub fn list(&self, folder: i64, limit: u32) -> Result<Vec<Header>> {
-        let mut st = self.0.prepare(&format!("SELECT {HEADER} FROM message WHERE folder = ?1 ORDER BY date DESC LIMIT ?2"))?;
-        st.query_map(params![folder, limit], header)?.collect()
+    /// 这些文件夹里符合筛选（[`UNREAD`] 等，可叠加）、主题或发件人名字、地址含有每一个词的邮件，新的在前；
+    /// 不分大小写只限英文字母
+    pub fn list(&self, folders: &[i64], only: u8, words: &[&str]) -> Result<Vec<Header>> {
+        let (cond, like) = filter(folders, only, words);
+        let mut st = self.0.prepare(&format!("SELECT {HEADER} FROM message WHERE {cond} ORDER BY date DESC"))?;
+        st.query_map(rusqlite::params_from_iter(like), header)?.collect()
     }
 
-    /// 文件夹里 uid 大于 `after`、`since` 起收到的未读邮件，新的在前（新信通知用）
-    pub fn fresh(&self, folder: i64, after: u32, since: i64) -> Result<Vec<Header>> {
-        let mut st = self.0.prepare(&format!("SELECT {HEADER} FROM message WHERE folder = ?1 AND uid > ?2 AND date >= ?3 AND flags & 1 = 0 ORDER BY date DESC"))?;
-        st.query_map(params![folder, after, since], header)?.collect()
+    /// 和 [`Store::list`] 同样的条件下有几封
+    pub fn count(&self, folders: &[i64], only: u8, words: &[&str]) -> Result<u32> {
+        let (cond, like) = filter(folders, only, words);
+        self.0.query_row(&format!("SELECT COUNT(*) FROM message WHERE {cond}"), rusqlite::params_from_iter(like), |r| r.get(0))
     }
 
-    /// 这些文件夹里主题、发件人名字或地址含有每一个词的邮件，新的在前；不分大小写只限英文字母
-    pub fn search(&self, folders: &[i64], words: &[&str]) -> Result<Vec<Header>> {
-        let ids: Vec<String> = folders.iter().map(i64::to_string).collect();
-        let mut sql = format!("SELECT {HEADER} FROM message WHERE folder IN ({})", ids.join(","));
-        for i in 1..=words.len() {
-            sql += &format!(" AND (subject LIKE ?{i} ESCAPE '\\' OR from_name LIKE ?{i} ESCAPE '\\' OR from_addr LIKE ?{i} ESCAPE '\\')");
-        }
-        let like = words.iter().map(|w| format!("%{}%", w.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")));
-        self.0.prepare(&(sql + " ORDER BY date DESC"))?.query_map(rusqlite::params_from_iter(like), header)?.collect()
-    }
-
-    /// 本地设上 / 去掉一个标记（[`SEEN`]、[`FLAGGED`]），同时记待写回，下次同步这个文件夹时写回服务器
-    pub fn mark(&self, folder: i64, uids: &[u32], flag: u8, on: bool) -> Result<()> {
+    /// 本地设上 / 去掉一个标记（[`SEEN`]、[`FLAGGED`]），同时记待写回，下次同步这个文件夹时写回服务器；标成已读的不再算待看新信。
+    /// 已经是这个状态的跳过，返回真正改了的 uid
+    pub fn mark(&self, folder: i64, uids: &[u32], flag: u8, on: bool) -> Result<Vec<u32>> {
         let tx = self.0.unchecked_transaction()?;
         let bits = if on { flag } else { 0 };
+        let mut changed = Vec::new();
         {
-            let mut set = tx.prepare("UPDATE message SET flags = flags & ~?3 | ?4 WHERE folder = ?1 AND uid = ?2")?;
+            let mut set = tx.prepare("UPDATE message SET flags = flags & ~?3 | ?4, fresh = fresh AND ?4 & 1 = 0 WHERE folder = ?1 AND uid = ?2 AND flags & ?3 <> ?4")?;
             let mut add = tx.prepare(
                 "INSERT INTO pending (folder, uid, bits, mask) VALUES (?1, ?2, ?4, ?3)
                  ON CONFLICT DO UPDATE SET bits = bits & ~?3 | ?4, mask = mask | ?3",
             )?;
-            for uid in uids {
-                set.execute(params![folder, uid, flag, bits])?;
-                add.execute(params![folder, uid, flag, bits])?;
+            for &uid in uids {
+                if set.execute(params![folder, uid, flag, bits])? > 0 {
+                    add.execute(params![folder, uid, flag, bits])?;
+                    changed.push(uid);
+                }
             }
         }
-        tx.commit()
+        tx.commit()?;
+        Ok(changed)
     }
 
     /// (uid, 改过的标记位, 它们的新值)
@@ -384,10 +408,47 @@ impl Store {
             .optional()
     }
 
+    /// 存正文，连同列表里显示的正文开头（[`message::snippet`]）
     pub fn put_body(&self, folder: i64, uid: u32, raw: &[u8]) -> Result<()> {
-        self.0.execute("INSERT OR REPLACE INTO body VALUES (?1, ?2, ?3)", params![folder, uid, raw])?;
+        let tx = self.0.unchecked_transaction()?;
+        tx.execute("INSERT OR REPLACE INTO body VALUES (?1, ?2, ?3)", params![folder, uid, raw])?;
+        tx.execute("UPDATE message SET snippet = ?3 WHERE folder = ?1 AND uid = ?2", params![folder, uid, message::snippet(raw)])?;
+        tx.commit()
+    }
+
+    /// 给缓存了正文、还没有正文开头的邮件补上（存正文时还不记正文开头的版本留下的），只在升级后头一次有活。
+    /// 每 100 封提交一次，界面那边的写不用等全部补完
+    pub fn fill_snippets(&self) -> Result<()> {
+        let todo: Vec<(i64, u32)> = {
+            let mut st = self.0.prepare("SELECT folder, uid FROM body JOIN message USING (folder, uid) WHERE snippet IS NULL")?;
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_>>()?
+        };
+        for chunk in todo.chunks(100) {
+            let tx = self.0.unchecked_transaction()?;
+            for &(folder, uid) in chunk {
+                let raw: Vec<u8> = tx.query_row("SELECT raw FROM body WHERE folder = ?1 AND uid = ?2", params![folder, uid], |r| r.get(0))?;
+                tx.execute("UPDATE message SET snippet = ?3 WHERE folder = ?1 AND uid = ?2", params![folder, uid, message::snippet(&raw)])?;
+            }
+            tx.commit()?;
+        }
         Ok(())
     }
+}
+
+/// [`Store::list`] 的 WHERE 条件和其中每个词的 LIKE 参数
+fn filter(folders: &[i64], only: u8, words: &[&str]) -> (String, Vec<String>) {
+    let ids: Vec<String> = folders.iter().map(i64::to_string).collect();
+    let mut cond = format!("folder IN ({})", ids.join(","));
+    for (bit, sql) in [(UNREAD, "flags & 1 = 0"), (STARRED, "flags & 2 <> 0"), (ATTACHED, "attach"), (FRESH, "fresh = 1")] {
+        if only & bit != 0 {
+            cond += &format!(" AND {sql}");
+        }
+    }
+    for i in 1..=words.len() {
+        cond += &format!(" AND (subject LIKE ?{i} ESCAPE '\\' OR from_name LIKE ?{i} ESCAPE '\\' OR from_addr LIKE ?{i} ESCAPE '\\')");
+    }
+    let like = words.iter().map(|w| format!("%{}%", w.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"))).collect();
+    (cond, like)
 }
 
 #[cfg(test)]
@@ -405,6 +466,8 @@ mod tests {
             from_name: String::new(),
             from_addr: String::new(),
             subject: format!("m{uid}"),
+            fresh: false,
+            snippet: String::new(),
         }
     }
 
@@ -434,7 +497,7 @@ mod tests {
         db.clear_pending(f, &[1], SEEN, true).unwrap();
         db.clear_pending(f, &[1], FLAGGED, true).unwrap();
         assert_eq!(db.pending(f).unwrap(), [(1, FLAGGED, 0)]);
-        assert_eq!(db.list(f, 9).unwrap().iter().find(|h| h.uid == 1).unwrap().flags, SEEN);
+        assert_eq!(db.list(&[f], 0, &[]).unwrap().iter().find(|h| h.uid == 1).unwrap().flags, SEEN);
         db.clear_pending(f, &[1], FLAGGED, false).unwrap();
         assert!(db.pending(f).unwrap().is_empty());
         db.mark(f, &[1], SEEN, false).unwrap();
@@ -445,15 +508,52 @@ mod tests {
         assert_eq!(db.remove(f, &[1, 9]).unwrap(), 1);
         assert!(db.pending(f).unwrap().is_empty() && db.body(f, 1).unwrap().is_none());
 
-        // 测试邮件的收到时间等于 uid
-        assert_eq!(db.latest(f).unwrap(), 3);
-        // 新信通知：2 已读，3 未读
-        let uids = |after, since| db.fresh(f, after, since).unwrap().iter().map(|h| h.uid).collect::<Vec<_>>();
-        assert_eq!((uids(0, 0), uids(3, 0), uids(0, 4)), (vec![3], vec![], vec![]));
         db.reset_folder(f, 7).unwrap();
-        assert_eq!((db.max_uid(f).unwrap(), db.latest(f).unwrap()), (0, 0));
+        assert_eq!(db.max_uid(f).unwrap(), 0);
         db.set_folders(acc, &[]).unwrap();
         assert!(db.folders(acc).unwrap().is_empty());
+    }
+
+    #[test]
+    fn fresh_until_read_or_cleared() {
+        let db = Store::open(":memory:").unwrap();
+        db.add_account(&Account { email: "a@x".into(), ..Default::default() }).unwrap();
+        let acc = db.accounts().unwrap()[0].id;
+        db.set_folders(acc, &[("INBOX".into(), Some("inbox"))]).unwrap();
+        let f = db.folders(acc).unwrap()[0].id;
+        let fresh = || db.list(&[f], FRESH, &[]).unwrap().iter().map(|h| h.uid).collect::<Vec<_>>();
+        // 首次同步拉下的 1 不算；之后新到的未读信算，已读的 4 不算
+        db.put_headers(f, &[header(1)]).unwrap();
+        db.put_headers(f, &[header(2), header(3), Header { flags: SEEN, ..header(4) }, header(5)]).unwrap();
+        db.set_fresh(f, 1).unwrap();
+        assert_eq!(fresh(), [5, 3, 2]);
+        // 本地打开、别的设备读过都去掉；再标回未读也不回来
+        db.mark(f, &[2], FLAGGED, true).unwrap();
+        db.mark(f, &[2], SEEN, true).unwrap();
+        db.set_flags(f, &[(3, SEEN)]).unwrap();
+        db.mark(f, &[2], SEEN, false).unwrap();
+        assert_eq!(fresh(), [5]);
+        assert_eq!(db.count(&[f], FRESH, &[]).unwrap(), 1);
+        assert!(db.list(&[f], 0, &[]).unwrap()[0].fresh);
+        // 已经是这个状态的不再记待写回，只返回真正改了的
+        assert_eq!(db.mark(f, &[2, 5], SEEN, false).unwrap(), Vec::<u32>::new());
+        assert_eq!(db.mark(f, &[2, 3], FLAGGED, true).unwrap(), [3]);
+        db.clear_fresh(None).unwrap();
+        assert!(fresh().is_empty());
+
+        // 存正文时记正文开头；早先存的正文没有，补上
+        let mail = |text: &str| format!("From: a@x\r\nSubject: s\r\n\r\n{text}\r\n").into_bytes();
+        db.put_body(f, 5, &mail("hello")).unwrap();
+        db.0.execute("INSERT INTO body VALUES (?1, 4, ?2)", params![f, mail("早先 存的")]).unwrap();
+        db.fill_snippets().unwrap();
+        let snippets: Vec<String> = db.list(&[f], 0, &[]).unwrap().into_iter().take(2).map(|h| h.snippet).collect();
+        assert_eq!(snippets, ["hello", "早先 存的"]);
+
+        // 一封的已知晓只去掉它
+        db.put_headers(f, &[header(6), header(7)]).unwrap();
+        db.set_fresh(f, 5).unwrap();
+        db.clear_fresh(Some((f, 6))).unwrap();
+        assert_eq!(fresh(), [7]);
     }
 
     #[test]
@@ -472,7 +572,7 @@ mod tests {
         };
         db.put_headers(inbox, &[mail(1, "Li Si", "li@x", "周报 第三周"), mail(2, "", "shop@x", "100% off_sale"), mail(3, "张三", "z@x", "周报")]).unwrap();
         db.put_headers(work, &[mail(4, "Wang", "w@x", "项目周报")]).unwrap();
-        let uids = |folders: &[i64], words: &[&str]| db.search(folders, words).unwrap().iter().map(|h| (h.folder, h.uid)).collect::<Vec<_>>();
+        let uids = |folders: &[i64], words: &[&str]| db.list(folders, 0, words).unwrap().iter().map(|h| (h.folder, h.uid)).collect::<Vec<_>>();
 
         // 新的在前；每个词都要匹配上，可以分别在主题和发件人里
         assert_eq!(uids(&[inbox], &["周报"]), [(inbox, 3), (inbox, 1)]);
@@ -484,5 +584,11 @@ mod tests {
         // 只搜给定的文件夹
         assert_eq!(uids(&[inbox, work], &["周报"]), [(work, 4), (inbox, 3), (inbox, 1)]);
         assert_eq!(uids(&[work], &["周报"]), [(work, 4)]);
+        // 筛选和搜索词叠加
+        db.mark(inbox, &[1], SEEN, true).unwrap();
+        db.mark(inbox, &[3], FLAGGED, true).unwrap();
+        let only = |only, words: &[&str]| db.list(&[inbox, work], only, words).unwrap().iter().map(|h| h.uid).collect::<Vec<_>>();
+        assert_eq!((only(UNREAD, &["周报"]), only(STARRED, &[]), only(UNREAD | STARRED, &["li"])), (vec![4, 3], vec![3], vec![]));
+        assert_eq!(db.count(&[inbox, work], UNREAD, &[]).unwrap(), 3);
     }
 }

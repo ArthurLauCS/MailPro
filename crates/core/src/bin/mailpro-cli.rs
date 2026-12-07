@@ -49,7 +49,7 @@ async fn run(args: Vec<&str>) -> Result<()> {
             }
         }
         ["list", email, folder] => {
-            for h in db.list(folder_of(&db, email, folder)?.1.id, 50)? {
+            for h in db.list(&[folder_of(&db, email, folder)?.1.id], 0, &[])?.into_iter().take(50) {
                 let date = DateTime::from_timestamp(h.date, 0).unwrap_or_default().with_timezone(&Local);
                 let from = if h.from_name.is_empty() { &h.from_addr } else { &h.from_name };
                 let unread = if h.flags & store::SEEN == 0 { '●' } else { ' ' };

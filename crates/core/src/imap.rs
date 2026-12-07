@@ -128,9 +128,11 @@ pub async fn sync_all<T: Io>(s: &mut Session<T>, db: &Store, acc: &Account, on: 
 
 /// 同步一个文件夹，结束时它处于选中状态：
 /// 1. 写回本地待写回的标记改动；
-/// 2. 拉 UID 比本地大的新邮件，是收件箱就连不超过 [`PREFETCH`] 的正文一起取：点开即显示，新信通知也能带正文开头；
+/// 2. 拉 UID 比本地大的新邮件；
 /// 3. 首次同步未完成或封数对不上时和服务器对账：删掉服务器已删的，从新到旧分批补拉缺的；
-/// 4. 更新已有邮件的标记，服务器支持 CONDSTORE 时只拉上次以后改过的。
+/// 4. 首次同步完成过的收件箱：这次拉到的 UID 比原先大的未读信（对账时补拉到的也算）记为待看新信，
+///    并取不超过 [`PREFETCH`] 的正文：点开即显示，列表和新信通知也能带正文开头。首次同步、UIDVALIDITY 变了重拉的不算；
+/// 5. 更新已有邮件的标记，服务器支持 CONDSTORE 时只拉上次以后改过的。
 pub async fn sync_folder<T: Io>(s: &mut Session<T>, db: &Store, f: &Folder) -> Result<Changes> {
     // 支持 CONDSTORE 的服务器在 SELECT 结果里必带 HIGHESTMODSEQ
     let mb = s.select(&f.name).await?;
@@ -146,16 +148,6 @@ pub async fn sync_folder<T: Io>(s: &mut Session<T>, db: &Store, f: &Folder) -> R
     let max = db.max_uid(f.id)?;
     if complete && mb.uid_next.is_none_or(|n| n > max + 1) {
         ch.new += fetch_headers(s, db, f.id, &format!("{}:*", max + 1)).await?;
-        if f.role.as_deref() == Some("inbox") {
-            for chunk in db.small(f.id, max, PREFETCH)?.chunks(BATCH) {
-                let mut fetched = s.uid_fetch(uid_set(chunk), "BODY.PEEK[]").await?;
-                while let Some(m) = fetched.try_next().await? {
-                    if let (Some(uid), Some(raw)) = (m.uid, m.body()) {
-                        db.put_body(f.id, uid, raw)?;
-                    }
-                }
-            }
-        }
     }
     if !complete || db.stats(f.id)?.0 != mb.exists {
         let server = s.uid_search("ALL").await?;
@@ -165,6 +157,17 @@ pub async fn sync_folder<T: Io>(s: &mut Session<T>, db: &Store, f: &Folder) -> R
         missing.sort_unstable_by(|a, b| b.cmp(a));
         for chunk in missing.chunks(BATCH) {
             ch.new += fetch_headers(s, db, f.id, &uid_set(chunk)).await?;
+        }
+    }
+    if complete && ch.new > 0 && f.role.as_deref() == Some("inbox") {
+        db.set_fresh(f.id, max)?;
+        for chunk in db.small(f.id, max, PREFETCH)?.chunks(BATCH) {
+            let mut fetched = s.uid_fetch(uid_set(chunk), "BODY.PEEK[]").await?;
+            while let Some(m) = fetched.try_next().await? {
+                if let (Some(uid), Some(raw)) = (m.uid, m.body()) {
+                    db.put_body(f.id, uid, raw)?;
+                }
+            }
         }
     }
 
@@ -350,6 +353,8 @@ fn header(folder: i64, m: &Fetch) -> Option<Header> {
         from_name: from.and_then(|a| a.name()).unwrap_or_default().into(),
         from_addr: from.and_then(|a| a.address()).unwrap_or_default().into(),
         subject: head.as_ref().and_then(|h| h.subject()).unwrap_or_default().into(),
+        fresh: false,
+        snippet: String::new(),
     })
 }
 
@@ -528,31 +533,14 @@ mod tests {
                         Some((a, _)) => a.parse::<u32>().unwrap()..=n,
                         None => set.parse().unwrap()..=set.parse().unwrap(),
                     };
-                    let raw = |u: u32| format!("From: a@x\r\nSubject: m{u}\r\n\r\nbody {u}\r\n");
                     match cmd.split(' ').collect::<Vec<_>>()[..] {
                         ["LIST", ..] => out += "* LIST () \"/\" INBOX\r\n",
                         ["SELECT", _] => out += &format!("* {n} EXISTS\r\n* OK [UIDVALIDITY 1]\r\n* OK [UIDNEXT {}]\r\n", n + 1),
                         ["UID", "SEARCH", "ALL"] => out += &format!("* SEARCH {}\r\n", (1..=n).map(|u| u.to_string()).collect::<Vec<_>>().join(" ")),
-                        ["UID", "FETCH", set, "BODY.PEEK[]"] => {
-                            for u in uids(set, n) {
-                                out += &format!("* {u} FETCH (UID {u} BODY[] {{{}}}\r\n{})\r\n", raw(u).len(), raw(u));
-                            }
-                        }
-                        ["UID", "FETCH", set, "(UID", "FLAGS)"] => {
-                            for u in uids(set, n) {
-                                out += &format!("* {u} FETCH (UID {u} FLAGS ())\r\n");
-                            }
-                        }
-                        ["UID", "FETCH", set, ..] => {
-                            for u in uids(set, n) {
-                                let (head, size) = (format!("From: a@x\r\nSubject: m{u}\r\n\r\n"), raw(u).len());
-                                out += &format!(
-                                    "* {u} FETCH (UID {u} FLAGS () INTERNALDATE \"28-Oct-2026 10:00:00 -0700\" RFC822.SIZE {size} \
-                                     BODYSTRUCTURE (\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 8 1) BODY[HEADER.FIELDS (FROM SUBJECT)] {{{}}}\r\n{head})\r\n",
-                                    head.len()
-                                );
-                            }
-                            if n < 3 {
+                        ["UID", "FETCH", set, ref what @ ..] => {
+                            out += &fetched(what, uids(set, n));
+                            let headers = !matches!(what, ["(UID", "FLAGS)"] | ["BODY.PEEK[]"]);
+                            if headers && n < 3 {
                                 n += 1;
                                 out += &format!("* {n} EXISTS\r\n");
                             }
@@ -601,6 +589,71 @@ mod tests {
             let inbox = db.folders(acc.id).unwrap().remove(0).id;
             assert_eq!(db.body(inbox, 3).unwrap().as_deref(), Some(&b"From: a@x\r\nSubject: m3\r\n\r\nbody 3\r\n"[..]));
             assert!(db.body(inbox, 2).unwrap().is_some() && db.body(inbox, 1).unwrap().is_none());
+            // 新到的记为待看新信并带正文开头，首次同步拉下的那封不算
+            let mut fresh: Vec<_> = db.list(&[inbox], store::FRESH, &[]).unwrap().into_iter().map(|h| (h.uid, h.snippet)).collect();
+            fresh.sort();
+            assert_eq!(fresh, [(2, "body 2".to_string()), (3, "body 3".to_string())]);
+        });
+    }
+
+    /// 假服务器对 `UID FETCH <set> <what>` 的应答：正文、标记，否则是列表要的邮件头；邮件 u 的正文是“body u”
+    fn fetched(what: &[&str], uids: impl Iterator<Item = u32>) -> String {
+        let raw = |u: u32| format!("From: a@x\r\nSubject: m{u}\r\n\r\nbody {u}\r\n");
+        uids.map(|u| match what {
+            ["BODY.PEEK[]"] => format!("* {u} FETCH (UID {u} BODY[] {{{}}}\r\n{})\r\n", raw(u).len(), raw(u)),
+            ["(UID", "FLAGS)"] => format!("* {u} FETCH (UID {u} FLAGS ())\r\n"),
+            _ => {
+                let (head, size) = (format!("From: a@x\r\nSubject: m{u}\r\n\r\n"), raw(u).len());
+                format!(
+                    "* {u} FETCH (UID {u} FLAGS () INTERNALDATE \"28-Oct-2026 10:00:00 -0700\" RFC822.SIZE {size} \
+                     BODYSTRUCTURE (\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 8 1) BODY[HEADER.FIELDS (FROM SUBJECT)] {{{}}}\r\n{head})\r\n",
+                    head.len()
+                )
+            }
+        })
+        .collect()
+    }
+
+    #[test]
+    fn fresh_from_reconcile() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let db = Store::open(":memory:").unwrap();
+            db.add_account(&Account { email: "a@x".into(), ..Default::default() }).unwrap();
+            let acc = db.accounts().unwrap().remove(0).id;
+            db.set_folders(acc, &[("INBOX".into(), Some("inbox"))]).unwrap();
+            let id = db.folders(acc).unwrap()[0].id;
+            // 收件箱已完成首次同步，本地有 1–3
+            db.reset_folder(id, 1).unwrap();
+            let old = |uid| Header { folder: id, uid, flags: 0, date: 0, size: 0, attach: false, from_name: String::new(), from_addr: String::new(), subject: String::new(), fresh: false, snippet: String::new() };
+            db.put_headers(id, &[old(1), old(2), old(3)]).unwrap();
+            db.finish_folder(id, None).unwrap();
+            let (client, server) = tokio::io::duplex(1 << 16);
+            // 假服务器：别处删了 1，SELECT 之后又到了 4。SELECT 报的 UIDNEXT 还没算上 4，只有对账能拉到它
+            let fake = async move {
+                let mut s = BufReader::new(server);
+                let mut line = String::new();
+                s.write_all(b"* OK ready\r\n").await.unwrap();
+                while s.read_line(&mut line).await.unwrap() > 0 {
+                    let req = std::mem::take(&mut line);
+                    let (tag, cmd) = req.trim_end().split_once(' ').unwrap();
+                    let out = match cmd.split(' ').collect::<Vec<_>>()[..] {
+                        ["SELECT", _] => "* 2 EXISTS\r\n* OK [UIDVALIDITY 1]\r\n* OK [UIDNEXT 4]\r\n".to_string(),
+                        ["UID", "SEARCH", "ALL"] => "* SEARCH 2 3 4\r\n".to_string(),
+                        ["UID", "FETCH", "1:*", ref what @ ..] => fetched(what, 2..=4),
+                        ["UID", "FETCH", set, ref what @ ..] => fetched(what, set.split(',').map(|u| u.parse().unwrap())),
+                        _ => String::new(),
+                    };
+                    s.write_all(format!("{out}{tag} OK done\r\n").as_bytes()).await.unwrap();
+                }
+            };
+            tokio::spawn(fake);
+            let mut s = login(client, "a@x", "p").await.unwrap();
+            let f = db.folders(acc).unwrap().remove(0);
+            sync_folder(&mut s, &db, &f).await.unwrap();
+            let fresh: Vec<_> = db.list(&[id], store::FRESH, &[]).unwrap().into_iter().map(|h| (h.uid, h.snippet)).collect();
+            assert_eq!(fresh, [(4, "body 4".to_string())]);
         });
     }
 
